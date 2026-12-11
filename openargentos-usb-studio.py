@@ -2,7 +2,8 @@
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw, GLib, Gio
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gtk, Adw, GLib, Gio, Gdk
 import json
 import subprocess
 import threading
@@ -15,8 +16,11 @@ import shutil
 import tempfile
 
 
-# Rutas absolutas: pkexec usa un PATH restringido
+# ----------------------------------------------------------------------
+# Localización de herramientas (pkexec usa un PATH restringido)
+# ----------------------------------------------------------------------
 def _find_tool(*candidates):
+    """Devuelve la ruta absoluta de la primera herramienta existente, o None."""
     for c in candidates:
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return c
@@ -26,7 +30,7 @@ def _find_tool(*candidates):
             found = shutil.which(name)
             if found:
                 return found
-    return candidates[0] if candidates else None
+    return None
 
 
 PARTED = _find_tool("/usr/sbin/parted", "/sbin/parted", "parted")
@@ -42,16 +46,35 @@ PKEXEC = _find_tool("/usr/bin/pkexec", "pkexec")
 BASH = _find_tool("/usr/bin/bash", "/bin/bash", "bash")
 
 
+def _part1(dev_path):
+    """Devuelve la ruta de la primera partición (sdX1 / nvme0n1p1)."""
+    return dev_path + ("p1" if dev_path and dev_path[-1].isdigit() else "1")
+
+
+def _normalize_hash(text):
+    """Quita prefijos tipo 'sha256:' y espacios; devuelve minúsculas."""
+    if not text:
+        return ""
+    t = text.strip().lower()
+    t = re.sub(r"^[a-z0-9]+\s*[:=]\s*", "", t)
+    t = re.sub(r"^[a-z0-9]+\s*\([^)]*\)\s*=\s*", "", t)
+    t = t.replace(" ", "")
+    return t
+
+
 class USBStudioWindow(Adw.ApplicationWindow):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.set_default_size(720, 700)
         self.set_title("OpenArgentOS USB Studio")
-        # Icono de la ventana / aplicación
         self.set_icon_name("drive-removable-media-usb")
 
         self.selected_iso_path = None
-        self._iso_checksum_ok = None
+        self._iso_checksum_ok = None          # True/False/None
+        self._verified_digest = None          # digest realmente verificado
+        self._verified_algo = None            # algoritmo del digest verificado
+        self._active_dialog = None            # referencia fuerte al AlertDialog
+        self._busy = False                    # evita operaciones concurrentes
 
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.set_content(main_box)
@@ -105,8 +128,10 @@ class USBStudioWindow(Adw.ApplicationWindow):
         self.load_usb_devices()
         self._check_dependencies()
 
+    # ------------------------------------------------------------------
+    # Utilidades
+    # ------------------------------------------------------------------
     def set_iso_path(self, path):
-        """Preselecciona una ISO (menú contextual / argumentos de línea de comandos)."""
         if not path:
             return
         path = os.path.abspath(path)
@@ -118,13 +143,17 @@ class USBStudioWindow(Adw.ApplicationWindow):
             return
         self.selected_iso_path = path
         self.file_row.set_subtitle(path)
+        self._reset_checksum_state()
+        self.stack.set_visible_child_name("iso")
+        self.update_status(f"ISO cargada: {os.path.basename(path)}")
+
+    def _reset_checksum_state(self):
         self._iso_checksum_ok = None
+        self._verified_digest = None
+        self._verified_algo = None
         self.checksum_result_row.set_subtitle("Sin verificar")
         self.checksum_result_row.remove_css_class("success")
         self.checksum_result_row.remove_css_class("error")
-        # Ir a la pestaña de grabar ISO
-        self.stack.set_visible_child_name("iso")
-        self.update_status(f"ISO cargada: {os.path.basename(path)}")
 
     def _check_dependencies(self):
         missing = []
@@ -145,45 +174,56 @@ class USBStudioWindow(Adw.ApplicationWindow):
                 "ntfs-3g exfatprogs e2fsprogs util-linux pkexec"
             )
 
+    def _run_lsblk_json(self, fields):
+        try:
+            res = subprocess.run(
+                [LSBLK or "lsblk", "-J", "-b", "-o", fields],
+                capture_output=True, text=True, check=True, timeout=5
+            )
+            return json.loads(res.stdout)
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError,
+                json.JSONDecodeError, OSError):
+            return None
+
     def load_usb_devices(self):
+        prev_dev = self.get_selected_device()
+
         self.device_model.splice(0, self.device_model.get_n_items(), [])
         self.device_data_map.clear()
 
-        try:
-            res = subprocess.run(
-                [LSBLK or "lsblk", "-J", "-b", "-o", "NAME,SIZE,RM,TRAN,TYPE,MODEL,LABEL"],
-                capture_output=True, text=True, check=True
-            )
-            data = json.loads(res.stdout)
-            devices = data.get("blockdevices", [])
-
-            count = 0
-            for dev in devices:
-                is_removable = bool(dev.get("rm"))
-                is_usb = (dev.get("tran") or "").lower() == "usb"
-                if dev.get("type") == "disk" and (is_removable or is_usb):
-                    name = dev.get("name")
-                    if not name:
-                        continue
-                    dev_path = f"/dev/{name}"
-                    size_bytes = int(dev.get("size") or 0)
-                    gb_size = round(size_bytes / (1024 ** 3), 1)
-                    model_name = (dev.get("model") or "USB Drive").strip()
-                    display_text = f"{model_name} ({dev_path} - {gb_size} GB)"
-
-                    self.device_model.append(display_text)
-                    self.device_data_map[count] = dev_path
-                    count += 1
-
-            if count == 0:
-                self.device_model.append("No se detectaron pendrives extraíbles")
-                self.update_status("No hay dispositivos USB extraíbles conectados.")
-            else:
-                self.update_status("Dispositivos USB detectados.")
-                self.combo_row.set_selected(0)
-        except Exception as e:
+        data = self._run_lsblk_json("NAME,SIZE,RM,TRAN,TYPE,MODEL,LABEL")
+        if data is None:
             self.device_model.append("Error al escanear unidades")
-            self.update_status(f"Error: {e}")
+            self.update_status("Error: no se pudo ejecutar lsblk.")
+            return
+
+        count = 0
+        restore_idx = None
+        for dev in data.get("blockdevices", []):
+            is_removable = bool(dev.get("rm"))
+            is_usb = (dev.get("tran") or "").lower() == "usb"
+            if dev.get("type") == "disk" and (is_removable or is_usb):
+                name = dev.get("name")
+                if not name:
+                    continue
+                dev_path = f"/dev/{name}"
+                size_bytes = int(dev.get("size") or 0)
+                gb_size = round(size_bytes / (1024 ** 3), 1)
+                model_name = (dev.get("model") or "USB Drive").strip()
+                display_text = f"{model_name} ({dev_path} - {gb_size} GB)"
+
+                self.device_model.append(display_text)
+                self.device_data_map[count] = dev_path
+                if prev_dev and prev_dev == dev_path:
+                    restore_idx = count
+                count += 1
+
+        if count == 0:
+            self.device_model.append("No se detectaron pendrives extraíbles")
+            self.update_status("No hay dispositivos USB extraíbles conectados.")
+        else:
+            self.update_status("Dispositivos USB detectados.")
+            self.combo_row.set_selected(restore_idx if restore_idx is not None else 0)
 
     def get_selected_device(self):
         idx = self.combo_row.get_selected()
@@ -195,21 +235,16 @@ class USBStudioWindow(Adw.ApplicationWindow):
     def _is_still_usb(self, dev_path):
         if not dev_path or not os.path.exists(dev_path):
             return False
-        try:
-            name = os.path.basename(dev_path)
-            res = subprocess.run(
-                [LSBLK or "lsblk", "-J", "-b", "-o", "NAME,RM,TRAN,TYPE"],
-                capture_output=True, text=True, check=True
-            )
-            data = json.loads(res.stdout)
-            for dev in data.get("blockdevices", []):
-                if dev.get("name") == name and dev.get("type") == "disk":
-                    is_removable = bool(dev.get("rm"))
-                    is_usb = (dev.get("tran") or "").lower() == "usb"
-                    return is_removable or is_usb
+        name = os.path.basename(dev_path)
+        data = self._run_lsblk_json("NAME,RM,TRAN,TYPE")
+        if data is None:
             return False
-        except Exception:
-            return False
+        for dev in data.get("blockdevices", []):
+            if dev.get("name") == name and dev.get("type") == "disk":
+                is_removable = bool(dev.get("rm"))
+                is_usb = (dev.get("tran") or "").lower() == "usb"
+                return is_removable or is_usb
+        return False
 
     def _confirm_destructive(self, title, body, callback):
         dialog = Adw.AlertDialog(heading=title, body=body)
@@ -220,65 +255,46 @@ class USBStudioWindow(Adw.ApplicationWindow):
         dialog.set_close_response("cancel")
 
         def on_response(dlg, response):
+            self._active_dialog = None
             if response == "ok":
                 callback()
 
         dialog.connect("response", on_response)
+        self._active_dialog = dialog
         dialog.present(self)
 
-    def _wait_for_partition(self, part_path, timeout=3.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if os.path.exists(part_path):
-                return True
-            time.sleep(0.2)
-        return os.path.exists(part_path)
-
-    def _run_privileged_script(self, script: str, capture=True):
-        """
-        Ejecuta un script bash completo con UN solo pkexec.
-        Así el usuario solo introduce la contraseña una vez por operación.
-        """
-        # Escribimos el script en un archivo temporal legible por root
-        fd, path = tempfile.mkstemp(prefix="usbstudio-", suffix=".sh")
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write("#!/bin/bash\nset -e\n")
-                f.write(script)
-                if not script.endswith("\n"):
-                    f.write("\n")
-            os.chmod(path, 0o700)
-
-            cmd = [PKEXEC or "pkexec", BASH or "bash", path]
-            if capture:
-                return subprocess.run(cmd, capture_output=True, text=True)
-            else:
-                # Para dd con progreso: no capturamos, devolvemos el Popen
-                return subprocess.Popen(
-                    cmd, stderr=subprocess.PIPE, text=True, bufsize=1
-                )
-        finally:
-            # No borramos todavía si es Popen; el caller limpia
-            # Para run síncrono sí borramos después
-            pass
-
-    def _cleanup_script(self, path):
-        try:
-            os.unlink(path)
-        except Exception:
-            pass
-
     def _unmount_script_lines(self, dev_path):
-        """Líneas de script para desmontar dispositivo y particiones."""
         umount = UMOUNT or "umount"
+        q = shlex.quote(dev_path)
         lines = [
-            f"# Desmontar {dev_path}",
-            f"for p in $(lsblk -ln -o NAME {shlex.quote(dev_path)} 2>/dev/null); do",
-            f"  {umount} \"/dev/$p\" 2>/dev/null || true",
-            f"done",
-            f"{umount} {shlex.quote(dev_path)}* 2>/dev/null || true",
+            f"# Desmontar {dev_path} y sus particiones",
+            f"while read -r _p; do",
+            f"  [ -n \"$_p\" ] && {umount} \"/dev/$_p\" 2>/dev/null || true",
+            f"done < <({LSBLK or 'lsblk'} -ln -o NAME {q} 2>/dev/null || true)",
+            f"{umount} {q} 2>/dev/null || true",
         ]
         return "\n".join(lines)
+
+    def _write_script(self, prefix, script, strict=False):
+        """Escribe un script bash temporal ejecutable y devuelve la ruta."""
+        fd, path = tempfile.mkstemp(prefix=prefix, suffix=".sh")
+        with os.fdopen(fd, "w") as f:
+            f.write("#!/bin/bash\n")
+            if strict:
+                f.write("set -e\n")
+            f.write(script)
+            if not script.endswith("\n"):
+                f.write("\n")
+        os.chmod(path, 0o700)
+        return path
+
+    def _cleanup_script(self, path):
+        if not path:
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------
     # Checksum
@@ -322,6 +338,43 @@ class USBStudioWindow(Adw.ApplicationWindow):
                     progress_cb(min(read / byte_count, 1.0))
         return h.hexdigest()
 
+    def _hash_device_via_pkexec(self, dev_path, algo_name, byte_count, progress_cb=None):
+        tool_map = {
+            "sha256": _find_tool("/usr/bin/sha256sum", "sha256sum"),
+            "sha1": _find_tool("/usr/bin/sha1sum", "sha1sum"),
+            "md5": _find_tool("/usr/bin/md5sum", "md5sum"),
+        }
+        tool = tool_map.get(algo_name) or _find_tool("/usr/bin/sha256sum", "sha256sum") or "sha256sum"
+        block = 4 * 1024 * 1024
+        count = max(1, (byte_count + block - 1) // block)
+        dd = DD or "dd"
+
+        script = self._unmount_script_lines(dev_path) + "\n"
+        script += "set +e\n"
+        script += (
+            f"{shlex.quote(dd)} if={shlex.quote(dev_path)} bs=4M count={count} "
+            f"status=none 2>/dev/null | {shlex.quote(tool)}\n"
+        )
+
+        path = None
+        try:
+            path = self._write_script("usbstudio-hash-", script)
+            res = subprocess.run(
+                [PKEXEC or "pkexec", BASH or "bash", path],
+                capture_output=True, text=True, timeout=600
+            )
+            if res.returncode != 0:
+                raise RuntimeError(res.stderr.strip() or "No se pudo verificar el dispositivo")
+            out = (res.stdout or "").strip().split()
+            if not out:
+                raise RuntimeError("Salida vacía al verificar el dispositivo")
+            digest = out[0].lower()
+            if progress_cb:
+                progress_cb(1.0)
+            return digest
+        finally:
+            self._cleanup_script(path)
+
     # ------------------------------------------------------------------
     # Vista 1: Grabar ISO
     # ------------------------------------------------------------------
@@ -355,6 +408,7 @@ class USBStudioWindow(Adw.ApplicationWindow):
 
         self.checksum_entry = Adw.EntryRow(title="Hash esperado")
         self.checksum_entry.set_text("")
+        self.checksum_entry.connect("changed", self._on_checksum_entry_changed)
         checksum_group.add(self.checksum_entry)
 
         self.checksum_result_row = Adw.ActionRow(
@@ -391,6 +445,15 @@ class USBStudioWindow(Adw.ApplicationWindow):
         page = self.stack.add_titled(page_box, "iso", "Grabar ISO")
         page.set_icon_name("media-flash-symbolic")
 
+    def _on_checksum_entry_changed(self, entry):
+        expected = _normalize_hash(entry.get_text())
+        if expected != self._verified_digest:
+            self._iso_checksum_ok = None
+            self.checksum_result_row.remove_css_class("success")
+            self.checksum_result_row.remove_css_class("error")
+            if self.checksum_result_row.get_subtitle() not in ("Sin verificar",) :
+                self.checksum_result_row.set_subtitle("Sin verificar")
+
     def on_select_iso_clicked(self, button):
         dialog = Gtk.FileDialog()
         dialog.set_title("Seleccionar imagen ISO")
@@ -415,13 +478,8 @@ class USBStudioWindow(Adw.ApplicationWindow):
                 self.file_row.set_subtitle(
                     self.selected_iso_path or "Ningún archivo .iso seleccionado"
                 )
-                self._iso_checksum_ok = None
-                self.checksum_result_row.set_subtitle("Sin verificar")
-                self.checksum_result_row.remove_css_class("success")
-                self.checksum_result_row.remove_css_class("error")
+                self._reset_checksum_state()
         except GLib.Error:
-            pass
-        except Exception:
             pass
 
     def on_verify_checksum_clicked(self, button):
@@ -429,7 +487,7 @@ class USBStudioWindow(Adw.ApplicationWindow):
             self.update_status("Error: Seleccioná un archivo .iso primero.")
             return
 
-        expected = (self.checksum_entry.get_text() or "").strip().lower()
+        expected = _normalize_hash(self.checksum_entry.get_text())
         algo_name, hash_factory = self._get_hash_algo()
         iso_size = os.path.getsize(self.selected_iso_path)
 
@@ -454,30 +512,35 @@ class USBStudioWindow(Adw.ApplicationWindow):
 
                     if not expected:
                         self._iso_checksum_ok = None
+                        self._verified_digest = None
+                        self._verified_algo = None
                         self.checksum_result_row.set_subtitle(digest)
                         self.checksum_result_row.remove_css_class("success")
                         self.checksum_result_row.remove_css_class("error")
                         try:
-                            display = self.get_display()
-                            if display:
-                                display.get_clipboard().set(digest)
-                                self.update_status(
-                                    f"{algo_name.upper()}: {digest}  (copiado al portapapeles)"
-                                )
-                            else:
-                                self.update_status(f"{algo_name.upper()}: {digest}")
-                        except Exception:
-                            self.update_status(f"{algo_name.upper()}: {digest}")
+                            provider = Gdk.ContentProvider.new_for_value(digest)
+                            clipboard = self.get_clipboard()
+                            clipboard.set_content(provider)
+
+                            self.update_status(
+                                f"{algo_name.upper()}: {digest}  (copiado al portapapeles)"
+                            )
+                        except Exception as e:
+                            self.update_status(f"{algo_name.upper()}: {digest}  (Error al copiar: {e})")
                         return
 
                     if digest == expected:
                         self._iso_checksum_ok = True
+                        self._verified_digest = digest
+                        self._verified_algo = algo_name
                         self.checksum_result_row.set_subtitle(f"✓ Coincide — {digest[:16]}…")
                         self.checksum_result_row.add_css_class("success")
                         self.checksum_result_row.remove_css_class("error")
                         self.update_status(f"Checksum {algo_name.upper()} correcto.")
                     else:
                         self._iso_checksum_ok = False
+                        self._verified_digest = None
+                        self._verified_algo = None
                         self.checksum_result_row.set_subtitle(
                             f"✗ No coincide — calculado: {digest[:16]}…"
                         )
@@ -498,6 +561,9 @@ class USBStudioWindow(Adw.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_start_burn(self, button):
+        if self._busy:
+            self.update_status("Hay una operación en curso. Esperá a que termine.")
+            return
         dev = self.get_selected_device()
         if not dev:
             self.update_status("Error: Por favor seleccioná un dispositivo USB válido.")
@@ -505,26 +571,34 @@ class USBStudioWindow(Adw.ApplicationWindow):
         if not self.selected_iso_path or not os.path.isfile(self.selected_iso_path):
             self.update_status("Error: Seleccioná un archivo .iso primero.")
             return
-
         if not self._is_still_usb(dev):
             self.update_status("Error: El dispositivo ya no es un USB extraíble o fue desconectado.")
             return
 
-        expected = (self.checksum_entry.get_text() or "").strip()
-        if expected and self._iso_checksum_ok is False:
-            self.update_status(
-                "El checksum de la ISO no coincide. No se grabará. "
-                "Verificá el hash o descargá de nuevo la imagen."
-            )
-            return
+        expected = _normalize_hash(self.checksum_entry.get_text())
+        algo_name, hash_factory = self._get_hash_algo()
+
+        if expected:
+            if self._iso_checksum_ok is False:
+                self.update_status(
+                    "El checksum de la ISO no coincide. No se grabará. "
+                    "Verificá el hash o descargá de nuevo la imagen."
+                )
+                return
+            if (self._verified_digest != expected) or (self._verified_algo != algo_name):
+                self.update_status(
+                    "El hash ingresado no fue verificado con el algoritmo actual. "
+                    "Presioná «Calcular y verificar» antes de grabar."
+                )
+                return
 
         iso_name = os.path.basename(self.selected_iso_path)
         iso_size = os.path.getsize(self.selected_iso_path)
         iso_gb = round(iso_size / (1024 ** 3), 2)
         verify_after = self.verify_after_switch.get_active()
-        algo_name, hash_factory = self._get_hash_algo()
 
         def do_burn():
+            self._busy = True
             self.btn_burn.set_sensitive(False)
             GLib.idle_add(self.iso_progress.set_fraction, 0.0)
             GLib.idle_add(self.iso_progress.set_text, "0 %")
@@ -536,21 +610,19 @@ class USBStudioWindow(Adw.ApplicationWindow):
                 daemon=True
             ).start()
 
-        warn_checksum = ""
-        if expected and self._iso_checksum_ok is None:
-            warn_checksum = (
-                "\n\nNota: hay un hash esperado pero aún no se verificó. "
-                "Se calculará antes de grabar."
-            )
-        elif expected and self._iso_checksum_ok is True:
-            warn_checksum = "\n\nChecksum de la ISO: correcto ✓"
+        warn = ""
+        if verify_after:
+            if expected:
+                warn = "\n\nDespués se verificará el hash del pendrive."
+            else:
+                warn = ("\n\nNota: sin hash esperado, la verificación posterior "
+                        "recalculará el hash de la ISO (más lento).")
 
         self._confirm_destructive(
             "Confirmar grabación de ISO",
             f"Se va a escribir «{iso_name}» ({iso_gb} GB) en {dev}.\n"
             "TODO el contenido del pendrive se perderá."
-            + warn_checksum
-            + ("\n\nDespués se verificará el hash del pendrive." if verify_after else "")
+            + warn
             + "\n\n¿Deseás continuar?",
             do_burn
         )
@@ -563,60 +635,52 @@ class USBStudioWindow(Adw.ApplicationWindow):
                 self.update_status("Error: El dispositivo ya no es un USB extraíble.")
                 return
 
-            if expected and self._iso_checksum_ok is not True:
-                self.update_status(f"Verificando {algo_name.upper()} de la ISO antes de grabar...")
-
-                def prog(f):
-                    GLib.idle_add(self.iso_progress.set_fraction, f * 0.3)
-                    GLib.idle_add(self.iso_progress.set_text, f"Checksum {int(f * 100)} %")
-
-                digest = self._compute_file_hash(iso_path, hash_factory, prog, iso_size).lower()
-                if digest != expected.strip().lower():
-                    self.update_status(
-                        f"Checksum {algo_name.upper()} INCORRECTO. Grabación cancelada."
-                    )
-                    GLib.idle_add(self.iso_progress.set_fraction, 0.0)
-                    GLib.idle_add(self.iso_progress.set_text, "Checksum falló")
-                    return
-                self.update_status(f"Checksum {algo_name.upper()} OK. Iniciando grabación...")
-
-            # Un solo script = una sola contraseña (umount + dd)
             dd = DD or "dd"
             script = self._unmount_script_lines(dev_path) + "\n"
             script += (
                 f"{shlex.quote(dd)} if={shlex.quote(iso_path)} of={shlex.quote(dev_path)} "
-                f"bs=4M status=progress conv=fsync oflag=direct\n"
+                f"bs=4M status=progress conv=fsync oflag=direct 2>&1 "
+                f"|| {shlex.quote(dd)} if={shlex.quote(iso_path)} of={shlex.quote(dev_path)} "
+                f"bs=4M status=progress conv=fsync 2>&1\n"
             )
 
-            fd, script_path = tempfile.mkstemp(prefix="usbstudio-burn-", suffix=".sh")
-            with os.fdopen(fd, "w") as f:
-                f.write("#!/bin/bash\nset -e\n")
-                f.write(script)
-            os.chmod(script_path, 0o700)
-
+            script_path = self._write_script("usbstudio-burn-", script)
             cmd = [PKEXEC or "pkexec", BASH or "bash", script_path]
             proc = subprocess.Popen(
-                cmd, stderr=subprocess.PIPE, text=True, bufsize=1
+                cmd, stderr=subprocess.STDOUT, stdout=subprocess.PIPE,
+                text=True, bufsize=1
             )
 
-            bytes_re = re.compile(r"^(\d+)\s+bytes")
-            base = 0.3 if (expected and self._iso_checksum_ok is not True) else 0.0
-            span = 0.95 - base if verify_after else 1.0 - base
+            bytes_re = re.compile(r"(\d+)\s+bytes")
+            base = 0.0
+            span = 0.95 if verify_after else 1.0
+            last_fraction = 0.0
 
-            for raw_line in proc.stderr:
-                line = raw_line.replace("\r", "\n").strip()
-                if not line:
-                    continue
-                match = bytes_re.match(line)
-                if match and iso_size > 0:
-                    written = int(match.group(1))
-                    fraction = base + min(written / iso_size, 1.0) * span
-                    pct = int(min(fraction, 0.99) * 100)
-                    GLib.idle_add(self.iso_progress.set_fraction, min(fraction, 0.99))
-                    GLib.idle_add(self.iso_progress.set_text, f"{pct} %")
-                    self.update_status(f"Escribiendo: {line}")
-                elif "bytes" in line.lower() or "copied" in line.lower():
-                    self.update_status(f"Escribiendo: {line}")
+            buf = ""
+            while True:
+                chunk = proc.stdout.read(1)
+                if not chunk:
+                    break
+                if chunk in ("\r", "\n"):
+                    line = buf.strip()
+                    buf = ""
+                    if not line:
+                        continue
+                    match = bytes_re.search(line)
+                    if match and iso_size > 0:
+                        written = int(match.group(1))
+                        fraction = base + min(written / iso_size, 1.0) * span
+                        fraction = min(fraction, 0.99)
+                        if fraction - last_fraction >= 0.001:
+                            last_fraction = fraction
+                            pct = int(fraction * 100)
+                            GLib.idle_add(self.iso_progress.set_fraction, fraction)
+                            GLib.idle_add(self.iso_progress.set_text, f"{pct} %")
+                            self.update_status(f"Escribiendo: {written} bytes")
+                else:
+                    buf += chunk
+                    if len(buf) > 4096:
+                        buf = buf[-1024:]
 
             proc.wait()
             if proc.returncode != 0:
@@ -639,18 +703,24 @@ class USBStudioWindow(Adw.ApplicationWindow):
                     GLib.idle_add(self.iso_progress.set_fraction, 0.95 + f * 0.05)
                     GLib.idle_add(self.iso_progress.set_text, f"Verificando {int(f * 100)} %")
 
+                device_digest = None
                 try:
                     device_digest = self._compute_device_hash(
                         dev_path, hash_factory, iso_size, prog_dev
                     ).lower()
-                except PermissionError:
+                except (PermissionError, OSError):
                     self.update_status("Solicitando permisos para verificar el pendrive...")
-                    device_digest = self._hash_device_via_pkexec(
-                        dev_path, algo_name, iso_size, prog_dev
-                    )
+                    try:
+                        device_digest = self._hash_device_via_pkexec(
+                            dev_path, algo_name, iso_size, prog_dev
+                        )
+                    except Exception as e:
+                        self.update_status(f"No se pudo verificar el pendrive: {e}")
+                        GLib.idle_add(self.iso_progress.set_text, "Verificación falló")
+                        return
 
                 if expected:
-                    iso_digest = expected.strip().lower()
+                    iso_digest = expected
                 else:
                     self.update_status(f"Recalculando {algo_name.upper()} de la ISO para comparar...")
                     iso_digest = self._compute_file_hash(
@@ -678,49 +748,10 @@ class USBStudioWindow(Adw.ApplicationWindow):
             GLib.idle_add(self.iso_progress.set_fraction, 0.0)
             GLib.idle_add(self.iso_progress.set_text, "Error")
         finally:
-            if script_path:
-                try:
-                    os.unlink(script_path)
-                except Exception:
-                    pass
+            self._cleanup_script(script_path)
+            self._busy = False
             GLib.idle_add(self.btn_burn.set_sensitive, True)
             GLib.idle_add(self.load_usb_devices)
-
-    def _hash_device_via_pkexec(self, dev_path, algo_name, byte_count, progress_cb=None):
-        tool_map = {
-            "sha256": _find_tool("/usr/bin/sha256sum", "sha256sum"),
-            "sha1": _find_tool("/usr/bin/sha1sum", "sha1sum"),
-            "md5": _find_tool("/usr/bin/md5sum", "md5sum"),
-        }
-        tool = tool_map.get(algo_name) or "sha256sum"
-        block = 4 * 1024 * 1024
-        count = (byte_count + block - 1) // block
-        dd = DD or "dd"
-        script = (
-            f"{shlex.quote(dd)} if={shlex.quote(dev_path)} bs=4M count={count} "
-            f"status=none 2>/dev/null | head -c {byte_count} | {shlex.quote(tool)}\n"
-        )
-        fd, path = tempfile.mkstemp(prefix="usbstudio-hash-", suffix=".sh")
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write("#!/bin/bash\nset -e\n")
-                f.write(script)
-            os.chmod(path, 0o700)
-            res = subprocess.run(
-                [PKEXEC or "pkexec", BASH or "bash", path],
-                capture_output=True, text=True
-            )
-            if res.returncode != 0:
-                raise RuntimeError(res.stderr.strip() or "No se pudo verificar el dispositivo")
-            digest = res.stdout.strip().split()[0]
-            if progress_cb:
-                progress_cb(1.0)
-            return digest.lower()
-        finally:
-            try:
-                os.unlink(path)
-            except Exception:
-                pass
 
     # ------------------------------------------------------------------
     # Vista 2: Formatear USB
@@ -761,19 +792,18 @@ class USBStudioWindow(Adw.ApplicationWindow):
         page.set_icon_name("drive-harddisk-symbolic")
 
     def on_start_format(self, button):
+        if self._busy:
+            self.update_status("Hay una operación en curso. Esperá a que termine.")
+            return
         dev = self.get_selected_device()
         if not dev:
             self.update_status("Error: Seleccioná un dispositivo USB.")
             return
-
         if not self._is_still_usb(dev):
             self.update_status("Error: El dispositivo ya no es un USB extraíble o fue desconectado.")
             return
-
         if not PARTED or not os.path.isfile(PARTED):
-            self.update_status(
-                "Error: no se encontró 'parted'. Instalá con: sudo apt install parted"
-            )
+            self.update_status("Error: no se encontró 'parted'. Instalá con: sudo apt install parted")
             return
 
         label = (self.label_entry.get_text() or "USB").strip()
@@ -786,6 +816,7 @@ class USBStudioWindow(Adw.ApplicationWindow):
         table_name = "GPT" if table_idx == 1 else "MBR"
 
         def do_format():
+            self._busy = True
             self.btn_format.set_sensitive(False)
             self.update_status(f"Formateando {dev} como {fs_name} ({table_name})...")
             threading.Thread(
@@ -810,10 +841,10 @@ class USBStudioWindow(Adw.ApplicationWindow):
                 self.update_status("Error: El dispositivo ya no es un USB extraíble.")
                 return
 
-            part_type_map = {0: "fat32", 1: "ntfs", 2: "fat32", 3: "ext4"}
+            part_type_map = {0: "fat32", 1: "ntfs", 2: "ntfs", 3: "ext4"}
             part_type = part_type_map.get(fs_idx, "fat32")
             label_type = "gpt" if table_idx == 1 else "msdos"
-            part_path = f"{dev_path}1"
+            part_path = _part1(dev_path)
 
             if fs_idx == 0:
                 mkfs = MKFS_VFAT or "mkfs.vfat"
@@ -828,40 +859,56 @@ class USBStudioWindow(Adw.ApplicationWindow):
                 mkfs = MKFS_EXT4 or "mkfs.ext4"
                 mkfs_cmd = f"{shlex.quote(mkfs)} -F -L {shlex.quote(label)} {shlex.quote(part_path)}"
 
+            dd = DD or "dd"
             script = self._unmount_script_lines(dev_path) + "\n"
+            
+            script += "echo 'Borrando tablas de particiones viejas...'\n"
+            script += f"{shlex.quote(dd)} if=/dev/zero of={shlex.quote(dev_path)} bs=1M count=10 status=none || true\n"
+            script += f"SIZE=$({shlex.quote(LSBLK or 'lsblk')} -b -d -n -o SIZE {shlex.quote(dev_path)} | tr -d ' ')\n"
+            script += f"END=$((SIZE - 10485760))\n"
+            script += f"if [ $END -gt 0 ]; then {shlex.quote(dd)} if=/dev/zero of={shlex.quote(dev_path)} bs=1M count=10 seek=$((END / 1048576)) status=none || true; fi\n"
+            script += f"{shlex.quote(WIPEFS or 'wipefs')} -a -f {shlex.quote(dev_path)} >/dev/null 2>&1 || true\n"
+            
+            script += "echo 'Creando nueva tabla de particiones...'\n"
             script += (
-                f"{shlex.quote(PARTED)} -s {shlex.quote(dev_path)} "
+                f"{shlex.quote(PARTED or 'parted')} -s {shlex.quote(dev_path)} "
                 f"mklabel {label_type} "
-                f"mkpart primary {part_type} 1MiB 100%\n"
+                f"mkpart primary {part_type} 1MiB 100% || true\n"
             )
-            script += "sleep 1\n"
+            
+            script += f"partprobe {shlex.quote(dev_path)} >/dev/null 2>&1 || true\n"
+            script += f"udevadm settle >/dev/null 2>&1 || true\n"
+            script += f"for i in {{1..15}}; do\n"
+            script += f"  if [ -b {shlex.quote(part_path)} ]; then break; fi\n"
+            script += f"  sleep 0.5\n"
+            script += f"done\n"
+            
+            script += "echo 'Escribiendo sistema de archivos...'\n"
+            script += f"{shlex.quote(WIPEFS or 'wipefs')} -a {shlex.quote(part_path)} >/dev/null 2>&1 || true\n"
             script += f"{mkfs_cmd}\n"
+            
+            script += "echo 'Sincronizando datos con el hardware...'\n"
+            script += f"sync\n"
 
-            fd, script_path = tempfile.mkstemp(prefix="usbstudio-fmt-", suffix=".sh")
-            with os.fdopen(fd, "w") as f:
-                f.write("#!/bin/bash\nset -e\n")
-                f.write(script)
-            os.chmod(script_path, 0o700)
-
+            script_path = self._write_script("usbstudio-fmt-", script, strict=False)
             res = subprocess.run(
                 [PKEXEC or "pkexec", BASH or "bash", script_path],
-                capture_output=True, text=True
+                capture_output=True, text=True, timeout=600
             )
             if res.returncode == 0:
-                self.update_status("¡Formato completado con éxito!")
+                self.update_status(f"¡Formato {mkfs.split('/')[-1]} completado y sincronizado!")
             else:
                 err = (res.stderr or res.stdout or "").strip()
                 self.update_status(
                     f"Error durante el formateo: {err or 'código ' + str(res.returncode)}"
                 )
+        except subprocess.TimeoutExpired:
+            self.update_status("Error: la operación de formateo excedió el tiempo máximo.")
         except Exception as e:
             self.update_status(f"Error al formatear: {e}")
         finally:
-            if script_path:
-                try:
-                    os.unlink(script_path)
-                except Exception:
-                    pass
+            self._cleanup_script(script_path)
+            self._busy = False
             GLib.idle_add(self.btn_format.set_sensitive, True)
             GLib.idle_add(self.load_usb_devices)
 
@@ -911,34 +958,31 @@ class USBStudioWindow(Adw.ApplicationWindow):
         page_box.append(self.btn_repair)
 
         page = self.stack.add_titled(page_box, "repair", "Reparar")
-        # Icono más habitual en temas Adwaita / Papirus / etc.
         page.set_icon_name("applications-engineering-symbolic")
 
     def on_start_repair(self, button):
+        if self._busy:
+            self.update_status("Hay una operación en curso. Esperá a que termine.")
+            return
         dev = self.get_selected_device()
         if not dev:
             self.update_status("Error: Seleccioná un dispositivo USB.")
             return
-
         if not self._is_still_usb(dev):
             self.update_status("Error: El dispositivo ya no es un USB extraíble o fue desconectado.")
             return
-
         if not PARTED or not os.path.isfile(PARTED):
-            self.update_status(
-                "Error: no se encontró 'parted'. Instalá con: sudo apt install parted"
-            )
+            self.update_status("Error: no se encontró 'parted'. Instalá con: sudo apt install parted")
             return
         if not WIPEFS or not os.path.isfile(WIPEFS):
-            self.update_status(
-                "Error: no se encontró 'wipefs'. Instalá con: sudo apt install util-linux"
-            )
+            self.update_status("Error: no se encontró 'wipefs'. Instalá con: sudo apt install util-linux")
             return
 
         table_idx = self.repair_table_combo.get_selected()
         table_name = "GPT" if table_idx == 1 else "MBR"
 
         def do_repair():
+            self._busy = True
             self.btn_repair.set_sensitive(False)
             self.update_status(f"Iniciando secuencia de reparación en {dev} ({table_name})...")
             threading.Thread(
@@ -966,43 +1010,58 @@ class USBStudioWindow(Adw.ApplicationWindow):
                 return
 
             label_type = "gpt" if table_idx == 1 else "msdos"
-            part_path = f"{dev_path}1"
+            part_path = _part1(dev_path)
             mkfs = MKFS_VFAT or "mkfs.vfat"
+            dd = DD or "dd"
 
             script = self._unmount_script_lines(dev_path) + "\n"
-            script += f"{shlex.quote(WIPEFS)} -a -f {shlex.quote(dev_path)}\n"
+            script += "echo 'Borrando firmas y tablas viejas...'\n"
+            
+            script += f"{shlex.quote(dd)} if=/dev/zero of={shlex.quote(dev_path)} bs=1M count=10 status=none || true\n"
+            script += f"SIZE=$({shlex.quote(LSBLK or 'lsblk')} -b -d -n -o SIZE {shlex.quote(dev_path)} | tr -d ' ')\n"
+            script += f"END=$((SIZE - 10485760))\n"
+            script += f"if [ $END -gt 0 ]; then {shlex.quote(dd)} if=/dev/zero of={shlex.quote(dev_path)} bs=1M count=10 seek=$((END / 1048576)) status=none || true; fi\n"
+            script += f"{shlex.quote(WIPEFS or 'wipefs')} -a -f {shlex.quote(dev_path)} >/dev/null 2>&1 || true\n"
+            
+            script += "echo 'Creando tabla y partición...'\n"
             script += (
-                f"{shlex.quote(PARTED)} -s {shlex.quote(dev_path)} "
+                f"{shlex.quote(PARTED or 'parted')} -s {shlex.quote(dev_path)} "
                 f"mklabel {label_type} "
-                f"mkpart primary fat32 1MiB 100%\n"
+                f"mkpart primary fat32 1MiB 100% || true\n"
             )
-            script += "sleep 1\n"
+            
+            script += f"partprobe {shlex.quote(dev_path)} >/dev/null 2>&1 || true\n"
+            script += f"udevadm settle >/dev/null 2>&1 || true\n"
+            script += f"for i in {{1..15}}; do\n"
+            script += f"  if [ -b {shlex.quote(part_path)} ]; then break; fi\n"
+            script += f"  sleep 0.5\n"
+            script += f"done\n"
+            
+            script += "echo 'Formateando...'\n"
+            script += f"{shlex.quote(WIPEFS or 'wipefs')} -a {shlex.quote(part_path)} >/dev/null 2>&1 || true\n"
             script += f"{shlex.quote(mkfs)} -F 32 -n RECOVERED {shlex.quote(part_path)}\n"
+            
+            script += "echo 'Sincronizando...'\n"
+            script += f"sync\n"
 
-            fd, script_path = tempfile.mkstemp(prefix="usbstudio-repair-", suffix=".sh")
-            with os.fdopen(fd, "w") as f:
-                f.write("#!/bin/bash\nset -e\n")
-                f.write(script)
-            os.chmod(script_path, 0o700)
-
-            self.update_status("Ejecutando reparación (una sola solicitud de contraseña)...")
+            script_path = self._write_script("usbstudio-repair-", script, strict=False)
+            self.update_status("Ejecutando reparación profunda...")
             res = subprocess.run(
                 [PKEXEC or "pkexec", BASH or "bash", script_path],
-                capture_output=True, text=True
+                capture_output=True, text=True, timeout=600
             )
             if res.returncode == 0:
-                self.update_status("¡El pendrive ha sido reparado con éxito!")
+                self.update_status("¡Pendrive reparado y sincronizado con éxito!")
             else:
                 err = (res.stderr or res.stdout or "").strip()
                 self.update_status(f"Error en la reparación: {err or 'código ' + str(res.returncode)}")
+        except subprocess.TimeoutExpired:
+            self.update_status("Error: la reparación excedió el tiempo máximo.")
         except Exception as e:
             self.update_status(f"Error en la reparación: {e}")
         finally:
-            if script_path:
-                try:
-                    os.unlink(script_path)
-                except Exception:
-                    pass
+            self._cleanup_script(script_path)
+            self._busy = False
             GLib.idle_add(self.btn_repair.set_sensitive, True)
             GLib.idle_add(self.load_usb_devices)
 
@@ -1014,7 +1073,10 @@ class USBStudioApp(Adw.Application):
             flags=Gio.ApplicationFlags.HANDLES_OPEN
             | Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
+        
+        # Forzar el modo oscuro para que coincida con la estética del sistema
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        
         self._pending_iso = None
         self._window = None
 
@@ -1031,7 +1093,6 @@ class USBStudioApp(Adw.Application):
         win.present()
 
     def do_open(self, files, hint):
-        # Clic derecho → "Abrir con" / asociación MIME
         if files:
             path = files[0].get_path()
             if path:
@@ -1040,7 +1101,6 @@ class USBStudioApp(Adw.Application):
 
     def do_command_line(self, command_line):
         args = command_line.get_arguments()
-        # args[0] = ejecutable; el resto pueden ser rutas a ISO
         for arg in args[1:]:
             if arg.startswith("-"):
                 continue
@@ -1053,7 +1113,9 @@ class USBStudioApp(Adw.Application):
 
 
 if __name__ == "__main__":
+    # Configurar el nombre para que XFCE y otros docks lo muestren correctamente
     GLib.set_prgname("openargentos-usb-studio")
     GLib.set_application_name("OpenArgentOS USB Studio")
+    
     app = USBStudioApp()
     app.run(None)
